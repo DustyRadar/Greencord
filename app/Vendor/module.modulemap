@@ -1,0 +1,4 @@
+module GreencordFFI {
+    header "greencord_ffi.h"
+    export *
+}

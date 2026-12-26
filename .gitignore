@@ -1,0 +1,26 @@
+# Rust
+/target
+**/*.rs.bk
+Cargo.lock
+
+# Swift / macOS
+/app/.build
+/app/.swiftpm
+/app/Packages
+/build
+/dist
+*.dmg
+*.app
+*.dSYM
+*.dSYM.zip
+.DS_Store
+
+# IDE
+.vscode/
+.idea/
+*.xcuserdata
+*.xcworkspace/xcuserdata/
+
+# Generated FFI libs
+/app/Vendor/*.a
+/app/Vendor/*.h

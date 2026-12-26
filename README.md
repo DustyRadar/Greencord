@@ -1,15 +1,20 @@
 # Greencord
 
-A lightweight, native Apple Silicon macOS app for **wired USB file transfers** between your Mac and any Android phone.
+A lightweight, native Apple Silicon macOS app for **wired USB** and **wireless Quick Share (Wi-Fi)** file transfers between your Mac and any Android phone.
 
-Zero Electron. Zero `libmtp`. Zero `libusb`. Powered by a pure-**Rust (`nusb`, direct macOS IOKit)** MTP engine with a native **Swift 6 / SwiftUI** interface (**macOS 15 Sequoia+** vibrancy + full **Liquid Glass on macOS 26+**).
+Zero Electron. Zero `libmtp`. Zero `libusb`. Zero Android companion app or browser uploads. Powered by a pure-**Rust (`nusb`, direct macOS IOKit)** MTP engine and a native **Swift 6 / Network.framework / CryptoKit** Quick Share engine (**macOS 15 Sequoia+** vibrancy + full **Liquid Glass on macOS 26+**).
 
 ## Features
 
+- **Two-Way Quick Share (Wi-Fi LAN)** — Works natively with your Android phone's built-in **Quick Share** on the same Wi-Fi network (or mobile hotspot), with zero Android app and zero browser tabs:
+  - **Phone → Mac:** Your Mac appears directly inside Android's Quick Share sheet. Supports files, text snippets, and links with a native **Accept / Decline** sheet and matching 4-digit **PIN**. Saves received files to `~/Downloads` by default (configurable in *Settings → Quick Share*).
+  - **Mac → Phone:** Send files wirelessly from the **Quick Share drop zone** (available even when no USB cable is plugged in) or directly from the **Menu Bar** once Quick Share (*Everyone*) is open on your phone.
+  - Supports modern hidden-name Android Quick Share broadcasts (17-byte `n=` mDNS records), atomic `.part` receiving, live MB/s & ETA in the Transfers popover, and **Show in Finder** on completed files.
+  - Implemented from scratch in MIT-licensed Swift (`QuickShareCore`) using native Bonjour (`_FC9F5ED42C8A._tcp`), P-256 UKEY2 handshake, and `AES-256-CBC` + `HMAC-SHA256`. *(Requires both devices on the same local Wi-Fi/hotspot; off-Wi-Fi AirDrop/Wi-Fi Direct isn't exposed to third-party macOS apps.)*
 - **Smart Auto-Open & Auto-Close on USB Connect** — A lightweight background USB watcher (`greencord-watcher`, 0% idle CPU) manages Greencord's lifecycle automatically:
   - Verifies the phone exposes real MTP storage (`max_capacity > 0`) before launching, so plugging in while locked or in **No data transfer** mode won't pop the app open unnecessarily.
   - Launches automatically and loads your files right away as soon as you switch to **File Transfer** (with immediate loading feedback).
-  - Detects when you switch back to **No data transfer** or unplug (when idle with no active transfers, dialogs, or Settings open), clears stale files, closes cleanly, and re-arms itself so switching back to **File Transfer** reopens Greencord. Manually quitting (`⌘Q`) keeps it closed until you replug.
+  - Detects when you switch back to **No data transfer** or unplug (when idle with no active transfers, dialogs, Quick Share prompts, or Settings open), clears stale files, closes cleanly, and re-arms itself so switching back to **File Transfer** reopens Greencord. Manually quitting (`⌘Q`) keeps it closed until you replug.
   - Automatically registers and reloads its LaunchAgent when installed or updated in `/Applications`. Configurable in *Settings → Auto-Open*.
 - **Open & Preview Without Manual Copying**
   - **Quick Look (`Space`)** for files and folders (shows folder contents breakdown & total size) backed by an auto-managed LRU preview cache (default 2 GB cap).
@@ -32,11 +37,13 @@ Zero Electron. Zero `libmtp`. Zero `libusb`. Powered by a pure-**Rust (`nusb`, d
 
 ### First Launch Note
 
-Because Greencord is free and open source (MIT License) without paid Apple notarization, macOS may show a one-time *"Apple could not verify Greencord"* warning on first open. Either open it once, go to **System Settings → Privacy & Security → Open Anyway**, or run:
+1. **Gatekeeper (unsigned open-source build):** Because Greencord is free and open source (MIT License) without paid Apple notarization, macOS may show a one-time *"Apple could not verify Greencord"* warning on first open. Either go to **System Settings → Privacy & Security → Open Anyway**, or run:
 
-```bash
-xattr -dr com.apple.quarantine /Applications/Greencord.app
-```
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/Greencord.app
+   ```
+
+2. **Quick Share Local Network Permission:** For wireless Quick Share to discover and advertise on Wi-Fi, enable **Greencord** in **System Settings → Privacy & Security → Local Network**, then click **Retry** (or relaunch). If you update an ad-hoc build and Quick Share stops discovering, toggle **Greencord** **OFF → ON** in Local Network (and allow incoming connections if macOS **Firewall** is enabled).
 
 ## Keyboard & Trackpad Shortcuts
 
@@ -83,7 +90,7 @@ open dist/Greencord.app
 # 4. Run Swift unit tests
 cd app && swift test && cd ..
 
-# 5. Package compressed DMG installer (dist/Greencord-0.1.0-arm64.dmg)
+# 5. Package compressed DMG installer (dist/Greencord-0.2.0-arm64.dmg)
 ./scripts/build-dmg.sh
 ```
 

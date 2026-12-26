@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import PreviewEngine
+import QuickShareCore
 import SwiftUI
 import TransportCore
 import UniformTypeIdentifiers
@@ -63,6 +64,9 @@ struct TransferRecord: Identifiable, Sendable {
     var status: TransferStatus
     var startedAt: Date
     let cancellation: TransferCancellation
+    var quickShareID: String? = nil
+    var subtitle: String? = nil
+    var revealedURL: URL? = nil
 
     var progress: Double {
         guard bytesTotal > 0 else { return status == .completed ? 1 : 0 }
@@ -168,6 +172,21 @@ final class AppModel {
     var infoTarget: RemoteItem?
     var cacheSizeBytes: UInt64 = 0
 
+    // Quick Share (Wi-Fi LAN)
+    let quickShareService: QuickShareService
+    var quickShareEnabled: Bool = true
+    var quickShareSaveFolder: URL = QuickShareService.defaultDownloadsDirectory()
+    var quickShareDeviceName: String = Host.current().localizedName ?? "Mac"
+    var quickShareReady: Bool = false
+    var quickShareError: String?
+    var quickSharePeers: [QuickSharePeer] = []
+    var quickShareIncomingRequest: QuickShareIncomingRequest?
+    var quickShareOutgoingWaiting: (id: String, peerName: String, pinCode: String)?
+    var quickSharePendingFiles: [URL] = []
+    var showQuickSharePeerPicker = false
+    private var quickShareTransferMap: [String: UUID] = [:]
+    private let prefsDefaults = UserDefaults(suiteName: "io.github.greencord.app")
+
     // Preferences
     var preferredEngine: TransportMode = .mtp
     var autoSyncEdits = false
@@ -205,6 +224,20 @@ final class AppModel {
     @ObservationIgnored private nonisolated(unsafe) var dragStartEvent: NSEvent?
 
     init() {
+        let defaults = UserDefaults(suiteName: "io.github.greencord.app")
+        let savedEnabled = defaults?.object(forKey: "quickShareEnabled") as? Bool ?? true
+        let savedFolderPath = defaults?.string(forKey: "quickShareSaveFolder")
+        let savedFolder = savedFolderPath.map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? QuickShareService.defaultDownloadsDirectory()
+        let savedDeviceName = defaults?.string(forKey: "quickShareDeviceName")
+        let resolvedName = (savedDeviceName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? savedDeviceName!
+            : (Host.current().localizedName ?? "Mac")
+        self.quickShareEnabled = savedEnabled
+        self.quickShareSaveFolder = savedFolder
+        self.quickShareDeviceName = resolvedName
+        self.quickShareService = QuickShareService(deviceName: resolvedName, saveDirectory: savedFolder)
+
         editWatcher = EditSyncWatcher { [weak self] item, url in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -214,6 +247,10 @@ final class AppModel {
                     self.pendingEditSync = PendingEditSync(item: item, localURL: url)
                 }
             }
+        }
+        configureQuickShareCallbacks()
+        if savedEnabled {
+            quickShareService.start()
         }
         installSpaceKeyMonitor()
         installTrackpadSwipeMonitor()
@@ -443,6 +480,8 @@ final class AppModel {
                           !self.showNewFolderSheet,
                           !self.showDeleteConfirm,
                           self.conflictRequest == nil,
+                          self.quickShareIncomingRequest == nil,
+                          self.quickShareOutgoingWaiting == nil,
                           !NativeMediaWindowController.shared.isVisible else {
                         continue
                     }
@@ -510,6 +549,8 @@ final class AppModel {
         let settingsVisible = NSApp.windows.contains { $0.title == "Greencord Settings" && $0.isVisible }
         guard AutoOpenAgentManager.shared.isEnabled,
               activeTransferCount == 0,
+              quickShareIncomingRequest == nil,
+              quickShareOutgoingWaiting == nil,
               !settingsVisible,
               !showDeleteConfirm,
               conflictRequest == nil else {
@@ -1432,6 +1473,12 @@ final class AppModel {
     }
 
     func cancelTransfer(_ record: TransferRecord) {
+        if let qsID = record.quickShareID {
+            quickShareService.cancelTransfer(id: qsID)
+            if quickShareOutgoingWaiting?.id == qsID {
+                quickShareOutgoingWaiting = nil
+            }
+        }
         record.cancellation.cancel()
         markTransfer(id: record.id, status: .cancelled)
     }
@@ -1564,6 +1611,222 @@ final class AppModel {
         if panel.runModal() == .OK {
             uploadURLs(panel.urls)
         }
+    }
+
+    // MARK: - Quick Share (Wi-Fi LAN)
+
+    private func configureQuickShareCallbacks() {
+        quickShareService.onPeersChanged = { [weak self] peers in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.quickSharePeers = peers
+                // If user already dropped/picked files while waiting for their phone to appear and 1 phone appears, keep picker open or let them click.
+                if !self.quickSharePendingFiles.isEmpty && self.showQuickSharePeerPicker == false && peers.count == 1 && self.transport == nil {
+                    // Ready in card; user can click Send or it's shown cleanly.
+                }
+            }
+        }
+        quickShareService.onStatusChanged = { [weak self] ready, err in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.quickShareReady = ready
+                self.quickShareError = err
+            }
+        }
+        quickShareService.onIncomingRequest = { [weak self] req in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.quickShareIncomingRequest = req
+                NSApp.requestUserAttention(.informationalRequest)
+                if !NSApp.isActive {
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+                if let win = NSApp.windows.first(where: { $0.canBecomeMain && $0.title != "Greencord Settings" }) {
+                    win.makeKeyAndOrderFront(nil)
+                }
+            }
+        }
+        quickShareService.onTransferEvent = { [weak self] event in
+            Task { @MainActor [weak self] in
+                self?.handleQuickShareEvent(event)
+            }
+        }
+    }
+
+    private func handleQuickShareEvent(_ event: QuickShareTransferEvent) {
+        switch event {
+        case let .awaitingConsent(id, peerName, pinCode):
+            quickShareOutgoingWaiting = (id: id, peerName: peerName, pinCode: pinCode)
+        case let .accepted(id):
+            if quickShareOutgoingWaiting?.id == id {
+                quickShareOutgoingWaiting = nil
+            }
+        case let .started(id, direction, label, peerName, totalBytes):
+            let record = TransferRecord(
+                name: label,
+                direction: direction == .receive ? .download : .upload,
+                bytesDone: 0,
+                bytesTotal: totalBytes,
+                speedBytesPerSec: 0,
+                status: .active,
+                startedAt: Date(),
+                cancellation: TransferCancellation(),
+                quickShareID: id,
+                subtitle: "Quick Share • \(peerName)"
+            )
+            quickShareTransferMap[id] = record.id
+            transfers.insert(record, at: 0)
+            showTransfersPopover = true
+        case let .progress(id, bytesDone, totalBytes):
+            guard let localID = quickShareTransferMap[id],
+                  let record = transfers.first(where: { $0.id == localID }) else { return }
+            updateTransfer(id: localID, done: bytesDone, total: totalBytes, started: record.startedAt)
+        case let .finished(id, savedURLs, openedURL):
+            if quickShareOutgoingWaiting?.id == id {
+                quickShareOutgoingWaiting = nil
+            }
+            if let localID = quickShareTransferMap.removeValue(forKey: id),
+               let idx = transfers.firstIndex(where: { $0.id == localID }) {
+                transfers[idx].status = .completed
+                transfers[idx].bytesDone = transfers[idx].bytesTotal
+                transfers[idx].revealedURL = savedURLs.first
+            }
+            if let url = openedURL {
+                NSWorkspace.shared.open(url)
+                showToast("Opened link from Quick Share")
+            } else if !savedURLs.isEmpty {
+                let folderName = savedURLs[0].deletingLastPathComponent().lastPathComponent
+                showToast(savedURLs.count == 1
+                    ? "Saved \"\(savedURLs[0].lastPathComponent)\" to \(folderName)"
+                    : "Saved \(savedURLs.count) files to \(folderName)")
+            } else {
+                showToast("Sent via Quick Share")
+            }
+        case let .failed(id, message):
+            if quickShareOutgoingWaiting?.id == id {
+                quickShareOutgoingWaiting = nil
+            }
+            if let localID = quickShareTransferMap.removeValue(forKey: id) {
+                markTransfer(id: localID, status: .failed(message))
+            }
+            showToast(message, isError: true)
+        case let .cancelled(id):
+            if quickShareOutgoingWaiting?.id == id {
+                quickShareOutgoingWaiting = nil
+            }
+            if let localID = quickShareTransferMap.removeValue(forKey: id) {
+                markTransfer(id: localID, status: .cancelled)
+            }
+        }
+    }
+
+    func updateQuickShareEnabled(_ enabled: Bool) {
+        quickShareEnabled = enabled
+        prefsDefaults?.set(enabled, forKey: "quickShareEnabled")
+        if enabled {
+            quickShareService.start()
+        } else {
+            quickShareService.stop()
+            quickSharePeers = []
+            quickShareReady = false
+            quickShareError = nil
+        }
+    }
+
+    func restartQuickShare() {
+        quickShareError = nil
+        quickShareReady = false
+        quickShareService.restart()
+    }
+
+    func updateQuickShareDeviceName(_ name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effective = trimmed.isEmpty ? (Host.current().localizedName ?? "Mac") : trimmed
+        quickShareDeviceName = effective
+        prefsDefaults?.set(effective, forKey: "quickShareDeviceName")
+        quickShareService.updateDeviceName(effective)
+    }
+
+    func chooseQuickShareSaveFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = quickShareSaveFolder
+        panel.prompt = "Select Folder"
+        if panel.runModal() == .OK, let url = panel.url {
+            quickShareSaveFolder = url
+            prefsDefaults?.set(url.path, forKey: "quickShareSaveFolder")
+            quickShareService.updateSaveDirectory(url)
+            showToast("Quick Share downloads set to \(url.lastPathComponent)")
+        }
+    }
+
+    func resetQuickShareSaveFolder() {
+        let downloads = QuickShareService.defaultDownloadsDirectory()
+        quickShareSaveFolder = downloads
+        prefsDefaults?.removeObject(forKey: "quickShareSaveFolder")
+        quickShareService.updateSaveDirectory(downloads)
+    }
+
+    func respondToQuickShareIncoming(accept: Bool) {
+        guard let req = quickShareIncomingRequest else { return }
+        quickShareIncomingRequest = nil
+        quickShareService.respondToIncoming(id: req.id, accept: accept)
+    }
+
+    func cancelQuickShareOutgoingWaiting() {
+        guard let waiting = quickShareOutgoingWaiting else { return }
+        quickShareOutgoingWaiting = nil
+        quickShareService.cancelTransfer(id: waiting.id)
+    }
+
+    func promptQuickShareSend(to peer: QuickSharePeer?) {
+        let urlsToSend: [URL]
+        if !quickSharePendingFiles.isEmpty && peer != nil {
+            urlsToSend = quickSharePendingFiles
+            quickSharePendingFiles.removeAll()
+        } else {
+            let panel = NSOpenPanel()
+            panel.canChooseDirectories = false
+            panel.canChooseFiles = true
+            panel.allowsMultipleSelection = true
+            panel.prompt = peer.map { "Send to \($0.name)" } ?? "Send via Quick Share"
+            guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+            urlsToSend = panel.urls
+        }
+
+        if let peer {
+            sendFilesViaQuickShare(urlsToSend, to: peer)
+        } else {
+            queueOrSendViaQuickShare(urlsToSend)
+        }
+    }
+
+    func queueOrSendViaQuickShare(_ urls: [URL]) {
+        let files = urls.filter(\.isFileURL)
+        guard !files.isEmpty else { return }
+        if !quickShareEnabled {
+            updateQuickShareEnabled(true)
+        }
+        if quickSharePeers.count == 1 {
+            sendFilesViaQuickShare(files, to: quickSharePeers[0])
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+            if let win = NSApp.windows.first(where: { $0.canBecomeMain && $0.title != "Greencord Settings" }) {
+                win.makeKeyAndOrderFront(nil)
+            }
+            quickSharePendingFiles = files
+            showQuickSharePeerPicker = true
+        }
+    }
+
+    func sendFilesViaQuickShare(_ urls: [URL], to peer: QuickSharePeer) {
+        NSApp.activate(ignoringOtherApps: true)
+        if let win = NSApp.windows.first(where: { $0.canBecomeMain && $0.title != "Greencord Settings" }) {
+            win.makeKeyAndOrderFront(nil)
+        }
+        quickShareService.sendFiles(urls, toPeerID: peer.id)
     }
 
     // MARK: - Toasts

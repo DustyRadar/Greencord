@@ -7,6 +7,7 @@ struct SettingsView: View {
     @State private var autoOpenRequireMTP = AutoOpenAgentManager.shared.requireMTP
     @State private var autoOpenBringToFront = AutoOpenAgentManager.shared.bringToFront
     @State private var agentStatusError: String?
+    @State private var quickShareNameDraft = ""
 
     var body: some View {
         Form {
@@ -44,6 +45,61 @@ struct SettingsView: View {
                 }
             }
 
+            Section("Quick Share (Wi-Fi LAN)") {
+                Toggle(
+                    "Enable Quick Share over local Wi-Fi",
+                    isOn: Binding(
+                        get: { model.quickShareEnabled },
+                        set: { model.updateQuickShareEnabled($0) }
+                    )
+                )
+
+                TextField("Device name", text: $quickShareNameDraft)
+                    .disabled(!model.quickShareEnabled)
+                    .onSubmit {
+                        model.updateQuickShareDeviceName(quickShareNameDraft)
+                    }
+                    .onAppear {
+                        quickShareNameDraft = model.quickShareDeviceName
+                    }
+                    .onDisappear {
+                        if quickShareNameDraft != model.quickShareDeviceName {
+                            model.updateQuickShareDeviceName(quickShareNameDraft)
+                        }
+                    }
+
+                HStack {
+                    Text("Save received files to")
+                    Spacer()
+                    Text(model.quickShareSaveFolder.path)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: 190, alignment: .trailing)
+                    Button("Choose…") {
+                        model.chooseQuickShareSaveFolder()
+                    }
+                    Button {
+                        NSWorkspace.shared.open(model.quickShareSaveFolder)
+                    } label: {
+                        Image(systemName: "folder")
+                    }
+                    .help("Open folder in Finder")
+                }
+
+                if model.quickShareSaveFolder.standardizedFileURL != FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads").standardizedFileURL {
+                    Button("Reset to Downloads") {
+                        model.resetQuickShareSaveFolder()
+                    }
+                    .controlSize(.small)
+                }
+
+                Text(model.quickShareError ?? "Works with your phone's built-in Quick Share on the same Wi-Fi (or mobile hotspot). No Android app required.")
+                    .font(.caption)
+                    .foregroundStyle(model.quickShareError != nil ? .orange : .secondary)
+            }
+
             Section("Connection & Transfers") {
                 Picker("Default mode", selection: $model.preferredEngine) {
                     Text("MTP (Plug & play — recommended)").tag(TransportMode.mtp)
@@ -77,11 +133,11 @@ struct SettingsView: View {
 
             Section("About") {
                 LabeledContent("License", value: "MIT (Open Source)")
-                LabeledContent("Engine", value: "Rust nusb (direct IOKit) + Optional ADB")
-                LabeledContent("Version", value: "0.1.0")
+                LabeledContent("Engine", value: "Rust nusb (IOKit) · Quick Share · ADB")
+                LabeledContent("Version", value: "0.2.0")
             }
         }
         .formStyle(.grouped)
-        .frame(width: 520, height: 470)
+        .frame(width: 540, height: 620)
     }
 }

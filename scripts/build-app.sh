@@ -49,9 +49,9 @@ cat > "$CONTENTS/Info.plist" <<'EOF'
     <key>CFBundleIdentifier</key>
     <string>io.github.greencord.app</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>2</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>0.2.0</string>
     <key>CFBundleExecutable</key>
     <string>Greencord</string>
     <key>CFBundlePackageType</key>
@@ -64,6 +64,12 @@ cat > "$CONTENTS/Info.plist" <<'EOF'
     <true/>
     <key>NSHumanReadableCopyright</key>
     <string>MIT License © 2026 Greencord Contributors</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_FC9F5ED42C8A._tcp</string>
+    </array>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Greencord uses your local Wi-Fi network to discover and transfer files with nearby Android phones via Quick Share.</string>
     <key>UTExportedTypeDeclarations</key>
     <array>
         <dict>

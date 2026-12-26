@@ -58,12 +58,28 @@ private struct TransferRow: View {
             HStack(spacing: 8) {
                 Image(systemName: record.direction == .download ? "arrow.down.circle.fill" : "arrow.up.circle.fill")
                     .foregroundStyle(statusColor)
-                Text(record.name)
-                    .font(.callout.weight(.medium))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(record.name)
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if let subtitle = record.subtitle {
+                        Text(subtitle)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 Spacer()
-                if record.status == .active {
+                if record.status == .completed, let url = record.revealedURL {
+                    Button {
+                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                    } label: {
+                        Image(systemName: "magnifyingglass.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Show in Finder")
+                } else if record.status == .active {
                     Button(action: onCancel) {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)

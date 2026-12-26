@@ -98,6 +98,17 @@ struct MainWindowView: View {
                 model.infoTarget = nil
             }
         }
+        .sheet(item: $model.quickShareIncomingRequest) { req in
+            QuickShareIncomingSheet(
+                request: req,
+                saveFolderName: model.quickShareSaveFolder.lastPathComponent
+            ) { accept in
+                model.respondToQuickShareIncoming(accept: accept)
+            }
+        }
+        .sheet(isPresented: $model.showQuickSharePeerPicker) {
+            QuickSharePeerPickerSheet(model: model)
+        }
         .sheet(item: $model.folderQuickLook) { state in
             FolderQuickLookSheet(
                 state: state,
@@ -431,6 +442,8 @@ struct MainWindowView: View {
                     .tint(Color.greencordEmerald)
                     .controlSize(.large)
 
+                    QuickShareCardView(model: model)
+
                     if let err = model.connectionError {
                         HStack(alignment: .top, spacing: 10) {
                             Image(systemName: "exclamationmark.triangle.fill")
@@ -489,6 +502,26 @@ struct MainWindowView: View {
     @ViewBuilder
     private var bannersOverlay: some View {
         VStack(spacing: 8) {
+            if let waiting = model.quickShareOutgoingWaiting {
+                HStack(spacing: 12) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Waiting for \(waiting.peerName) to accept • PIN")
+                        .font(.callout.weight(.medium))
+                    Text(waiting.pinCode)
+                        .font(.system(.callout, design: .monospaced).weight(.semibold))
+                        .foregroundStyle(Color.greencordEmerald)
+                    Button("Cancel") {
+                        model.cancelQuickShareOutgoingWaiting()
+                    }
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .adaptiveGlassCard(cornerRadius: 12)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
             if let edit = model.pendingEditSync {
                 HStack(spacing: 12) {
                     Image(systemName: "square.and.pencil")
@@ -528,6 +561,7 @@ struct MainWindowView: View {
         .padding(.bottom, 34)
         .animation(.spring(duration: 0.28), value: model.toast)
         .animation(.spring(duration: 0.28), value: model.pendingEditSync?.id)
+        .animation(.spring(duration: 0.28), value: model.quickShareOutgoingWaiting?.id)
     }
 
     @ToolbarContentBuilder

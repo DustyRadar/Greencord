@@ -130,12 +130,43 @@ struct GreencordApp: App {
                     Task { await model.disconnect() }
                 }
             } else {
-                Text("No phone connected")
+                Text("No USB phone connected")
                 Button("Connect Phone") {
                     Task { await model.connect(mode: model.preferredEngine) }
                 }
             }
             Divider()
+            if model.quickShareEnabled {
+                Text(model.quickShareReady ? "Quick Share: Ready" : "Quick Share: Starting…")
+                if model.quickSharePeers.isEmpty {
+                    Button("Send via Quick Share…") {
+                        model.promptQuickShareSend(to: nil)
+                    }
+                } else {
+                    ForEach(model.quickSharePeers) { peer in
+                        Button("Send to \(peer.name)…") {
+                            model.promptQuickShareSend(to: peer)
+                        }
+                    }
+                }
+                Button("Open Received Folder (\(model.quickShareSaveFolder.lastPathComponent))") {
+                    NSWorkspace.shared.open(model.quickShareSaveFolder)
+                }
+                Button("Disable Quick Share") {
+                    model.updateQuickShareEnabled(false)
+                }
+            } else {
+                Button("Enable Quick Share") {
+                    model.updateQuickShareEnabled(true)
+                }
+            }
+            Divider()
+            Button("Open Greencord") {
+                NSApp.activate(ignoringOtherApps: true)
+                if let win = NSApp.windows.first(where: { $0.canBecomeMain && $0.title != "Greencord Settings" }) {
+                    win.makeKeyAndOrderFront(nil)
+                }
+            }
             Button("Quit Greencord") {
                 NSApplication.shared.terminate(nil)
             }

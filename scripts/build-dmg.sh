@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Greencord"
-VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$ROOT_DIR/dist/${APP_NAME}.app/Contents/Info.plist" 2>/dev/null || echo "0.1.0")"
+VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$ROOT_DIR/dist/${APP_NAME}.app/Contents/Info.plist" 2>/dev/null || echo "0.2.0")"
 ARCH="$(uname -m)"
 DMG_NAME="${APP_NAME}-${VERSION}-${ARCH}.dmg"
 DIST_DIR="$ROOT_DIR/dist"

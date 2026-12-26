@@ -8,7 +8,7 @@ Zero Electron. Zero `libmtp`. Zero `libusb`. Powered by a pure-**Rust (`nusb`, d
 
 - **Smart Auto-Open & Auto-Close on USB Connect** — A lightweight background USB watcher (`greencord-watcher`, 0% idle CPU) manages Greencord's lifecycle automatically:
   - Verifies the phone exposes real MTP storage (`max_capacity > 0`) before launching, so plugging in while locked or in **No data transfer** mode won't pop the app open unnecessarily.
-  - Launches automatically and loads your files right away as soon as you switch to **File Transfer** (with immediate loading feedback and a progress bar).
+  - Launches automatically and loads your files right away as soon as you switch to **File Transfer** (with immediate loading feedback).
   - Detects when you switch back to **No data transfer** or unplug (when idle with no active transfers, dialogs, or Settings open), clears stale files, closes cleanly, and re-arms itself so switching back to **File Transfer** reopens Greencord. Manually quitting (`⌘Q`) keeps it closed until you replug.
   - Automatically registers and reloads its LaunchAgent when installed or updated in `/Applications`. Configurable in *Settings → Auto-Open*.
 - **Open & Preview Without Manual Copying**

@@ -44,6 +44,10 @@ final class OutboundQuickShareConnection: QuickShareConnection, @unchecked Senda
     private var transferLabel: String
     private var cancelled = false
     private var didFinishCleanly = false
+    private var handshakeTimeoutWork: DispatchWorkItem?
+    private let probeOnly: Bool
+    private var onProbeResult: (@Sendable (Bool) -> Void)?
+    private var probeReported = false
 
     weak var delegate: OutboundQuickShareDelegate?
 
@@ -56,12 +60,16 @@ final class OutboundQuickShareConnection: QuickShareConnection, @unchecked Senda
         localEndpointID: String,
         localDeviceName: String,
         peerName: String,
-        urlsToSend: [URL]
+        urlsToSend: [URL],
+        probeOnly: Bool = false,
+        onProbeResult: (@Sendable (Bool) -> Void)? = nil
     ) {
         self.localEndpointID = localEndpointID
         self.localDeviceName = localDeviceName
         self.peerName = peerName
         self.urlsToSend = urlsToSend
+        self.probeOnly = probeOnly
+        self.onProbeResult = onProbeResult
         self.transferLabel = urlsToSend.count == 1
             ? urlsToSend[0].lastPathComponent
             : "\(urlsToSend.count) files"
@@ -82,6 +90,29 @@ final class OutboundQuickShareConnection: QuickShareConnection, @unchecked Senda
             self.lastError = QuickShareError.cancelled
             self.sendDisconnectionAndClose()
         }
+    }
+
+    override func start() {
+        scheduleHandshakeTimeout()
+        super.start()
+    }
+
+    private func scheduleHandshakeTimeout() {
+        handshakeTimeoutWork?.cancel()
+        let timeout: TimeInterval = probeOnly ? 4.0 : 8.0
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.connectionClosed else { return }
+            if self.state != .sentIntroduction && self.state != .sendingFiles && self.state != .finished {
+                self.fail(with: QuickShareError.unavailable)
+            }
+        }
+        handshakeTimeoutWork = work
+        queue.asyncAfter(deadline: .now() + timeout, execute: work)
+    }
+
+    private func cancelHandshakeTimeout() {
+        handshakeTimeoutWork?.cancel()
+        handshakeTimeoutWork = nil
     }
 
     override func connectionReady() {
@@ -136,6 +167,17 @@ final class OutboundQuickShareConnection: QuickShareConnection, @unchecked Senda
             state = .sentPairedKeyResult
         case .sentPairedKeyResult:
             guard type == SharingFrameType.pairedKeyResult.rawValue else { return }
+            if probeOnly {
+                // Wait briefly without sending IntroductionFrame so Contacts Only peers finish tearing down.
+                cancelHandshakeTimeout()
+                queue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                    guard let self, !self.connectionClosed else { return }
+                    self.reportProbe(true)
+                    self.didFinishCleanly = true
+                    self.sendDisconnectionAndClose()
+                }
+                return
+            }
             try sendIntroduction()
         case .sentIntroduction:
             guard type == SharingFrameType.response.rawValue,
@@ -148,7 +190,15 @@ final class OutboundQuickShareConnection: QuickShareConnection, @unchecked Senda
         }
     }
 
+    private func reportProbe(_ accepted: Bool) {
+        guard probeOnly, !probeReported else { return }
+        probeReported = true
+        onProbeResult?(accepted)
+        onProbeResult = nil
+    }
+
     override func handleClosed() {
+        cancelHandshakeTimeout()
         try? currentFile?.handle?.close()
         currentFile?.handle = nil
         for i in fileQueue.indices {
@@ -157,9 +207,19 @@ final class OutboundQuickShareConnection: QuickShareConnection, @unchecked Senda
         }
         fileQueue.removeAll()
 
+        if probeOnly {
+            reportProbe(false)
+            delegate?.outboundDidClose(id: id)
+            return
+        }
+
         if !didFinishCleanly {
             if cancelled || (lastError as? QuickShareError) == .cancelled {
                 delegate?.outboundDidEmitEvent(.cancelled(id: id))
+            } else if state != .sentIntroduction && state != .sendingFiles {
+                let msg = (lastError as? QuickShareError)?.localizedDescription
+                    ?? QuickShareError.unavailable.localizedDescription
+                delegate?.outboundDidEmitEvent(.failed(id: id, message: msg))
             } else {
                 let message = lastError?.localizedDescription ?? "Connection closed before transfer completed."
                 delegate?.outboundDidEmitEvent(.failed(id: id, message: message))
@@ -266,11 +326,13 @@ final class OutboundQuickShareConnection: QuickShareConnection, @unchecked Senda
         sendRawFrame(resp)
         encryptionDone = true
 
-        delegate?.outboundDidEmitEvent(.awaitingConsent(
-            id: id,
-            peerName: peerName,
-            pinCode: keys.pinCode
-        ))
+        if !probeOnly {
+            delegate?.outboundDidEmitEvent(.awaitingConsent(
+                id: id,
+                peerName: peerName,
+                pinCode: keys.pinCode
+            ))
+        }
     }
 
     private func handleServerConnectionResponse(_ frame: OfflineFrame) throws {
@@ -339,6 +401,7 @@ final class OutboundQuickShareConnection: QuickShareConnection, @unchecked Senda
             )
         )
         try sendSharingFrame(intro)
+        cancelHandshakeTimeout()
         state = .sentIntroduction
     }
 

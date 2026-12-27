@@ -109,6 +109,28 @@ struct MainWindowView: View {
         .sheet(isPresented: $model.showQuickSharePeerPicker) {
             QuickSharePeerPickerSheet(model: model)
         }
+        .sheet(item: $model.quickShareRenameTarget) { peer in
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Rename Quick Share Device")
+                    .font(.headline)
+                TextField("Device nickname (e.g. My Pixel 7 Pro)", text: $model.quickShareRenameText)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 320)
+                if let ip = peer.ipAddress {
+                    Text("Saved for local IP \(ip)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                HStack {
+                    Spacer()
+                    Button("Cancel") { model.quickShareRenameTarget = nil }
+                        .keyboardShortcut(.cancelAction)
+                    Button("Save") { model.commitQuickSharePeerRename() }
+                        .keyboardShortcut(.defaultAction)
+                }
+            }
+            .padding(20)
+        }
         .sheet(item: $model.folderQuickLook) { state in
             FolderQuickLookSheet(
                 state: state,

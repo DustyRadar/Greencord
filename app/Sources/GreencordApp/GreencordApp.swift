@@ -1,14 +1,118 @@
+import AppKit
 import SwiftUI
 import TransportCore
 
+@MainActor
+final class GreencordAppDelegate: NSObject, NSApplicationDelegate {
+    var onReopen: (() -> Void)?
+    var shouldStayAliveWhenWindowsClosed: (() -> Bool)?
+    private var windowObservers: [NSObjectProtocol] = []
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let center = NotificationCenter.default
+        let closeObserver = center.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let closingWindow = note.object as? NSWindow
+            MainActor.assumeIsolated {
+                guard let self,
+                      let closingWindow,
+                      Self.isAppManagedWindow(closingWindow),
+                      self.shouldStayAliveWhenWindowsClosed?() == true else {
+                    return
+                }
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self,
+                              self.shouldStayAliveWhenWindowsClosed?() == true,
+                              !self.hasVisibleManagedWindow(excluding: closingWindow),
+                              NSApp.activationPolicy() != .accessory else {
+                            return
+                        }
+                        NSApp.setActivationPolicy(.accessory)
+                    }
+                }
+            }
+        }
+
+        let keyObserver = center.addObserver(
+            forName: NSWindow.didBecomeKeyNotification,
+            object: nil,
+            queue: .main
+        ) { note in
+            let keyWindow = note.object as? NSWindow
+            MainActor.assumeIsolated {
+                guard let keyWindow,
+                      Self.isAppManagedWindow(keyWindow),
+                      NSApp.activationPolicy() != .regular else {
+                    return
+                }
+                NSApp.setActivationPolicy(.regular)
+            }
+        }
+
+        windowObservers = [closeObserver, keyObserver]
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        !(shouldStayAliveWhenWindowsClosed?() ?? false)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            onReopen?()
+        }
+        return false
+    }
+
+    private func hasVisibleManagedWindow(excluding excluded: NSWindow? = nil) -> Bool {
+        NSApp.windows.contains { win in
+            win !== excluded && win.isVisible && Self.isAppManagedWindow(win)
+        }
+    }
+
+    private static func isAppManagedWindow(_ window: NSWindow) -> Bool {
+        window.level == .normal
+            && window.styleMask.contains(.titled)
+            && window.sheetParent == nil
+            && !(window is NSPanel)
+    }
+}
+
+private struct WindowOpenerBinder: View {
+    let model: AppModel
+    let appDelegate: GreencordAppDelegate
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onAppear {
+                model.onOpenMainWindow = {
+                    openWindow(id: "main")
+                }
+                appDelegate.onReopen = {
+                    model.showMainWindow()
+                }
+                appDelegate.shouldStayAliveWhenWindowsClosed = {
+                    model.shouldRunInMenuBarOnly
+                }
+            }
+    }
+}
+
 @main
 struct GreencordApp: App {
+    @NSApplicationDelegateAdaptor(GreencordAppDelegate.self) private var appDelegate
     @State private var model = AppModel()
 
     var body: some Scene {
-        WindowGroup {
+        Window("Greencord", id: "main") {
             MainWindowView(model: model)
                 .frame(minWidth: 820, minHeight: 520)
+                .background(WindowOpenerBinder(model: model, appDelegate: appDelegate))
                 .onAppear {
                     // Start connecting immediately so watcher maintenance never delays loading files.
                     if model.transport == nil {
@@ -127,7 +231,7 @@ struct GreencordApp: App {
                 }
                 Divider()
                 Button("Disconnect Safely") {
-                    Task { await model.disconnect() }
+                    Task { await model.disconnect(userInitiated: true) }
                 }
             } else {
                 Text("No USB phone connected")
@@ -161,12 +265,6 @@ struct GreencordApp: App {
                 }
             }
             Divider()
-            Button("Open Greencord") {
-                NSApp.activate(ignoringOtherApps: true)
-                if let win = NSApp.windows.first(where: { $0.canBecomeMain && $0.title != "Greencord Settings" }) {
-                    win.makeKeyAndOrderFront(nil)
-                }
-            }
             Button("Quit Greencord") {
                 NSApplication.shared.terminate(nil)
             }

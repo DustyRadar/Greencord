@@ -4,13 +4,16 @@ import Foundation
 import GreencordFFI
 import IOKit
 import IOKit.usb
+import XPC
 
-/// Tiny background Login Item helper (0% idle CPU) that waits on macOS IOKit
-/// USB attachment notifications and automatically launches Greencord when an Android phone
-/// is ready for File Transfer — verifying real MTP storage is exposed so phones in
-/// "No data transfer" or locked mode don't trigger unwanted launches.
+/// On-demand USB helper launched by `launchd` via `LaunchEvents` (`com.apple.iokit.matching`)
+/// when a matching Android USB device or MTP interface attaches — or directly with `--wait-mtp`
+/// when Greencord closes because a plugged-in phone switched back to "No data transfer".
+///
+/// Always exits immediately once Greencord opens, the device unplugs, or nothing needs monitoring,
+/// so no helper process lingers in the background or triggers macOS "Running in Background" Dock icons.
 private let kAndroidVendorIDs: Set<Int> = [
-    0x18D1, // Google (Pixel series)
+    0x18D1, // Google
     0x04E8, // Samsung
     0x22B8, // Motorola
     0x2A70, // OnePlus
@@ -30,7 +33,6 @@ private let kAndroidVendorIDs: Set<Int> = [
 
 private let prefsDomain = "io.github.greencord.app"
 private let appBundleID = "io.github.greencord.app"
-private let rearmNotificationName = Notification.Name("io.github.greencord.watcher.rearm")
 private let pollIntervalSeconds: TimeInterval = 2.0
 private let maxTransientErrorRetries = 15
 
@@ -101,8 +103,6 @@ private func probeHasUsableStorage(serial: String?) -> StorageProbeResult {
 @MainActor
 private final class USBWatcher {
     private var notifyPort: IONotificationPortRef?
-    private var addedIter: io_iterator_t = 0
-    private var ifaceAddedIter: io_iterator_t = 0
     private var ifaceRemovedIter: io_iterator_t = 0
     private var lastLaunch: Date = .distantPast
 
@@ -110,10 +110,17 @@ private final class USBWatcher {
     private var launchedEntryIDs: Set<UInt64> = []
     private var errorRetryCounts: [UInt64: Int] = [:]
     private var isProbing = false
+    private var isLaunchingApp = false
     private var pollTimer: DispatchSourceTimer?
-    private var rearmObserver: NSObjectProtocol?
+    private var idleExitTimer: DispatchSourceTimer?
+    private let waitMTPMode: Bool
+    private var waitMTPGraceRemaining = 8
 
     private let probeQueue = DispatchQueue(label: "io.github.greencord.watcher.probe", qos: .utility)
+
+    init(waitMTPMode: Bool) {
+        self.waitMTPMode = waitMTPMode
+    }
 
     func start() {
         notifyPort = IONotificationPortCreate(kIOMainPortDefault)
@@ -126,26 +133,7 @@ private final class USBWatcher {
 
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
 
-        // 1. Watch MTP USB interfaces (6 / 1 / 1) appearing.
-        if let ifaceAddMatch = makeMTPInterfaceMatchingDict() {
-            IOServiceAddMatchingNotification(
-                notifyPort,
-                kIOFirstMatchNotification,
-                ifaceAddMatch,
-                { ctx, iter in
-                    guard let ctx else { return }
-                    let watcher = Unmanaged<USBWatcher>.fromOpaque(ctx).takeUnretainedValue()
-                    MainActor.assumeIsolated {
-                        watcher.drainMTPAdded(iter: iter, initial: false)
-                    }
-                },
-                selfPtr,
-                &ifaceAddedIter
-            )
-            drainMTPAdded(iter: ifaceAddedIter, initial: true)
-        }
-
-        // 2. Watch MTP USB interfaces terminating so unplugging resets launch state and stops polling.
+        // Watch MTP interface removals so unplugging lets the helper exit cleanly immediately.
         if let ifaceRemoveMatch = makeMTPInterfaceMatchingDict() {
             IOServiceAddMatchingNotification(
                 notifyPort,
@@ -164,66 +152,130 @@ private final class USBWatcher {
             drainMTPRemoved(iter: ifaceRemovedIter, initial: true)
         }
 
-        // 3. Watch Android USB devices directly (only used if user disabled autoOpenRequireMTP).
-        if let devMatch = IOServiceMatching("IOUSBHostDevice") as NSMutableDictionary? {
-            IOServiceAddMatchingNotification(
-                notifyPort,
-                kIOFirstMatchNotification,
-                devMatch,
-                { ctx, iter in
-                    guard let ctx else { return }
-                    let watcher = Unmanaged<USBWatcher>.fromOpaque(ctx).takeUnretainedValue()
-                    MainActor.assumeIsolated {
-                        watcher.drainDevices(iter: iter, initial: false)
-                    }
-                },
-                selfPtr,
-                &addedIter
-            )
-            drainDevices(iter: addedIter, initial: true)
-        }
-
-        // 4. Listen for auto-close re-arm signals from Greencord so switching back to File Transfer
-        // re-opens the app even when Android reuses the same USB interface without re-enumerating.
-        rearmObserver = DistributedNotificationCenter.default().addObserver(
-            forName: rearmNotificationName,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.handleRearm(retriesLeft: 6)
+        if waitMTPMode {
+            // Spawned by Greencord right as it exits after the phone switched back to No data transfer.
+            // Wait briefly for Greencord to finish exiting, then scan currently attached MTP interfaces.
+            waitForParentExitThenScan()
+        } else {
+            // Consume launchd's `com.apple.iokit.matching` XPC event stream so events are never dropped or looped.
+            xpc_set_event_stream_handler("com.apple.iokit.matching", .main) { [weak self] event in
+                let serviceID = xpc_dictionary_get_uint64(event, "IOMatchLaunchServiceID")
+                MainActor.assumeIsolated {
+                    self?.handleXPCEvent(serviceID: serviceID)
+                }
             }
+            // Exit promptly if invoked without any actionable matching event.
+            scheduleIdleExit(delay: 1.5)
         }
 
         CFRunLoopRun()
     }
 
-    private func handleRearm(retriesLeft: Int) {
+    private func waitForParentExitThenScan() {
+        guard isGreencordRunning() else {
+            scanExistingMTPInterfaces()
+            if !hasPendingUnlaunchedDevice() {
+                exit(0)
+            }
+            scheduleProbeIfNeeded()
+            return
+        }
+        guard waitMTPGraceRemaining > 0 else {
+            exit(0)
+        }
+        waitMTPGraceRemaining -= 1
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            MainActor.assumeIsolated {
+                self?.waitForParentExitThenScan()
+            }
+        }
+    }
+
+    private func handleXPCEvent(serviceID: UInt64) {
+        cancelIdleExit()
+
+        let defaults = UserDefaults(suiteName: prefsDomain)
+        let enabled = defaults?.object(forKey: "autoOpenEnabled") as? Bool ?? true
+        guard enabled else {
+            scheduleIdleExit(delay: 0.4)
+            return
+        }
+
         if isGreencordRunning() {
-            guard retriesLeft > 0 else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-                MainActor.assumeIsolated {
-                    self?.handleRearm(retriesLeft: retriesLeft - 1)
+            scheduleIdleExit(delay: 0.4)
+            return
+        }
+
+        let requireMTP = defaults?.object(forKey: "autoOpenRequireMTP") as? Bool ?? true
+
+        if serviceID != 0 {
+            let service = IOServiceGetMatchingService(kIOMainPortDefault, IORegistryEntryIDMatching(serviceID))
+            if service != 0 {
+                defer { IOObjectRelease(service) }
+                handleMatchedService(service, requireMTP: requireMTP)
+                if !isLaunchingApp && !isProbing && !hasPendingUnlaunchedDevice() {
+                    scheduleIdleExit(delay: 0.4)
                 }
+                return
+            }
+        }
+
+        // Fallback if IOMatchLaunchServiceID wasn't provided or already transitioned.
+        if !requireMTP {
+            if hasAttachedAndroidDevice() {
+                triggerLaunchAndExit()
+            } else {
+                scheduleIdleExit(delay: 0.4)
             }
             return
         }
-        launchedEntryIDs.removeAll()
-        errorRetryCounts.removeAll()
+
+        scanExistingMTPInterfaces()
+        if hasPendingUnlaunchedDevice() {
+            scheduleProbeIfNeeded()
+        } else {
+            scheduleIdleExit(delay: 0.4)
+        }
+    }
+
+    private func handleMatchedService(_ service: io_service_t, requireMTP: Bool) {
+        guard let vendor = readIntProperty(service: service, key: "idVendor") ?? readParentIntProperty(service: service, key: "idVendor"),
+              kAndroidVendorIDs.contains(vendor) else {
+            return
+        }
+
+        if !requireMTP {
+            triggerLaunchAndExit()
+            return
+        }
+
+        // Only probe MTP interfaces (6 / 1 / 1).
+        guard readIntProperty(service: service, key: "bInterfaceClass") == 6,
+              readIntProperty(service: service, key: "bInterfaceSubClass") == 1,
+              readIntProperty(service: service, key: "bInterfaceProtocol") == 1 else {
+            return
+        }
+
+        var entryID: UInt64 = 0
+        guard IORegistryEntryGetRegistryEntryID(service, &entryID) == KERN_SUCCESS else {
+            return
+        }
+        guard !launchedEntryIDs.contains(entryID) else { return }
+
+        let serial = readSerial(service: service)
+        attachedMTP[entryID] = AttachedMTPDevice(entryID: entryID, serial: serial)
+        errorRetryCounts[entryID] = 0
         scheduleProbeIfNeeded()
     }
 
-    private func makeMTPInterfaceMatchingDict() -> NSMutableDictionary? {
-        guard let dict = IOServiceMatching("IOUSBHostInterface") as NSMutableDictionary? else {
-            return nil
+    private func scanExistingMTPInterfaces() {
+        guard let match = makeMTPInterfaceMatchingDict() else { return }
+        var iter: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, match, &iter) == KERN_SUCCESS else {
+            return
         }
-        dict["bInterfaceClass"] = 6
-        dict["bInterfaceSubClass"] = 1
-        dict["bInterfaceProtocol"] = 1
-        return dict
-    }
+        defer { IOObjectRelease(iter) }
 
-    private func drainMTPAdded(iter: io_iterator_t, initial: Bool) {
         var service = IOIteratorNext(iter)
         while service != 0 {
             defer {
@@ -235,32 +287,45 @@ private final class USBWatcher {
                 continue
             }
             var entryID: UInt64 = 0
-            guard IORegistryEntryGetRegistryEntryID(service, &entryID) == KERN_SUCCESS else {
+            guard IORegistryEntryGetRegistryEntryID(service, &entryID) == KERN_SUCCESS,
+                  !launchedEntryIDs.contains(entryID) else {
                 continue
             }
-            let serial = readSerial(service: service)
-            attachedMTP[entryID] = AttachedMTPDevice(entryID: entryID, serial: serial)
+            attachedMTP[entryID] = AttachedMTPDevice(entryID: entryID, serial: readSerial(service: service))
             errorRetryCounts[entryID] = 0
-
-            // Don't pop Greencord unexpectedly when watcher starts or if Greencord is already open.
-            if initial || isGreencordRunning() {
-                launchedEntryIDs.insert(entryID)
-                continue
-            }
-
-            let defaults = UserDefaults(suiteName: prefsDomain)
-            let enabled = defaults?.object(forKey: "autoOpenEnabled") as? Bool ?? true
-            guard enabled else { continue }
-
-            let requireMTP = defaults?.object(forKey: "autoOpenRequireMTP") as? Bool ?? true
-            if !requireMTP {
-                launchedEntryIDs.insert(entryID)
-                triggerLaunch()
-                continue
-            }
-
-            scheduleProbeIfNeeded()
         }
+    }
+
+    private func hasAttachedAndroidDevice() -> Bool {
+        guard let match = IOServiceMatching("IOUSBHostDevice") else { return false }
+        var iter: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, match, &iter) == KERN_SUCCESS else {
+            return false
+        }
+        defer { IOObjectRelease(iter) }
+
+        var service = IOIteratorNext(iter)
+        while service != 0 {
+            defer {
+                IOObjectRelease(service)
+                service = IOIteratorNext(iter)
+            }
+            if let vendor = readIntProperty(service: service, key: "idVendor"),
+               kAndroidVendorIDs.contains(vendor) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func makeMTPInterfaceMatchingDict() -> NSMutableDictionary? {
+        guard let dict = IOServiceMatching("IOUSBHostInterface") as NSMutableDictionary? else {
+            return nil
+        }
+        dict["bInterfaceClass"] = 6
+        dict["bInterfaceSubClass"] = 1
+        dict["bInterfaceProtocol"] = 1
+        return dict
     }
 
     private func drainMTPRemoved(iter: io_iterator_t, initial: Bool) {
@@ -278,31 +343,9 @@ private final class USBWatcher {
                 errorRetryCounts.removeValue(forKey: entryID)
             }
         }
-        if !hasPendingUnlaunchedDevice() {
+        if !initial && !isLaunchingApp && !hasPendingUnlaunchedDevice() {
             stopPolling()
-        }
-    }
-
-    private func drainDevices(iter: io_iterator_t, initial: Bool) {
-        var service = IOIteratorNext(iter)
-        while service != 0 {
-            defer {
-                IOObjectRelease(service)
-                service = IOIteratorNext(iter)
-            }
-            if initial { continue }
-            guard let vendor = readIntProperty(service: service, key: "idVendor") ?? readParentIntProperty(service: service, key: "idVendor"),
-                  kAndroidVendorIDs.contains(vendor) else {
-                continue
-            }
-            let defaults = UserDefaults(suiteName: prefsDomain)
-            let enabled = defaults?.object(forKey: "autoOpenEnabled") as? Bool ?? true
-            guard enabled else { continue }
-
-            let requireMTP = defaults?.object(forKey: "autoOpenRequireMTP") as? Bool ?? true
-            guard !requireMTP else { continue }
-
-            triggerLaunch()
+            scheduleIdleExit(delay: 0.4)
         }
     }
 
@@ -316,24 +359,27 @@ private final class USBWatcher {
         let requireMTP = defaults?.object(forKey: "autoOpenRequireMTP") as? Bool ?? true
         guard enabled, requireMTP else {
             stopPolling()
+            if !isLaunchingApp {
+                scheduleIdleExit(delay: 0.4)
+            }
             return
         }
 
         guard let target = attachedMTP.values.first(where: { !launchedEntryIDs.contains($0.entryID) }) else {
             stopPolling()
-            return
-        }
-
-        if isGreencordRunning() {
-            // Mark active device as handled so quitting Greencord won't immediately relaunch it.
-            launchedEntryIDs.insert(target.entryID)
-            if !hasPendingUnlaunchedDevice() {
-                stopPolling()
+            if !isLaunchingApp {
+                scheduleIdleExit(delay: 0.4)
             }
             return
         }
 
-        guard !isProbing else { return }
+        if isGreencordRunning() {
+            stopPolling()
+            scheduleIdleExit(delay: 0.4)
+            return
+        }
+
+        guard !isProbing && !isLaunchingApp else { return }
         isProbing = true
         let entryID = target.entryID
         let serial = target.serial
@@ -351,17 +397,16 @@ private final class USBWatcher {
         isProbing = false
 
         guard attachedMTP[entryID] != nil, !launchedEntryIDs.contains(entryID) else {
-            if !hasPendingUnlaunchedDevice() {
+            if !isLaunchingApp && !hasPendingUnlaunchedDevice() {
                 stopPolling()
+                scheduleIdleExit(delay: 0.4)
             }
             return
         }
 
         if isGreencordRunning() {
-            launchedEntryIDs.insert(entryID)
-            if !hasPendingUnlaunchedDevice() {
-                stopPolling()
-            }
+            stopPolling()
+            scheduleIdleExit(delay: 0.4)
             return
         }
 
@@ -369,12 +414,10 @@ private final class USBWatcher {
         case .ready:
             launchedEntryIDs.insert(entryID)
             errorRetryCounts.removeValue(forKey: entryID)
-            if !hasPendingUnlaunchedDevice() {
-                stopPolling()
-            }
-            triggerLaunch()
+            stopPolling()
+            triggerLaunchAndExit()
         case .noStorage:
-            // Phone is locked or in "No data transfer" mode; keep polling gently until File Transfer is selected.
+            // Phone is locked or in "No data transfer" mode; keep polling gently until File Transfer is selected or unplugged.
             errorRetryCounts[entryID] = 0
             startPolling()
         case .transientError:
@@ -386,6 +429,7 @@ private final class USBWatcher {
                 launchedEntryIDs.insert(entryID)
                 if !hasPendingUnlaunchedDevice() {
                     stopPolling()
+                    scheduleIdleExit(delay: 0.4)
                 }
             }
         case .notFound:
@@ -393,11 +437,13 @@ private final class USBWatcher {
             errorRetryCounts.removeValue(forKey: entryID)
             if !hasPendingUnlaunchedDevice() {
                 stopPolling()
+                scheduleIdleExit(delay: 0.4)
             }
         }
     }
 
     private func startPolling() {
+        cancelIdleExit()
         guard pollTimer == nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now() + pollIntervalSeconds, repeating: pollIntervalSeconds)
@@ -415,14 +461,42 @@ private final class USBWatcher {
         pollTimer = nil
     }
 
+    private func scheduleIdleExit(delay: TimeInterval) {
+        idleExitTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + delay)
+        timer.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, !self.isLaunchingApp, !self.isProbing, !self.hasPendingUnlaunchedDevice() else {
+                    return
+                }
+                exit(0)
+            }
+        }
+        timer.resume()
+        idleExitTimer = timer
+    }
+
+    private func cancelIdleExit() {
+        idleExitTimer?.cancel()
+        idleExitTimer = nil
+    }
+
     private func isGreencordRunning() -> Bool {
         !NSRunningApplication.runningApplications(withBundleIdentifier: appBundleID).isEmpty
     }
 
-    private func triggerLaunch() {
+    private func triggerLaunchAndExit() {
+        guard !isLaunchingApp else { return }
         let now = Date()
-        guard now.timeIntervalSince(lastLaunch) > 3.0 else { return }
+        guard now.timeIntervalSince(lastLaunch) > 3.0 else {
+            scheduleIdleExit(delay: 0.4)
+            return
+        }
         lastLaunch = now
+        isLaunchingApp = true
+        cancelIdleExit()
+        stopPolling()
 
         let defaults = UserDefaults(suiteName: prefsDomain)
         let bringToFront = defaults?.object(forKey: "autoOpenBringToFront") as? Bool ?? true
@@ -469,7 +543,6 @@ private final class USBWatcher {
     }
 
     private func launchApp(activates: Bool) {
-        // Resolve sibling Greencord.app from `Greencord.app/Contents/MacOS/greencord-watcher`.
         let selfURL = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
         let appURL = selfURL
             .deletingLastPathComponent() // MacOS
@@ -482,16 +555,23 @@ private final class USBWatcher {
         } else if let found = NSWorkspace.shared.urlForApplication(withBundleIdentifier: appBundleID) {
             targetURL = found
         } else {
-            return
+            exit(0)
         }
 
         let config = NSWorkspace.OpenConfiguration()
         config.activates = activates
-        NSWorkspace.shared.openApplication(at: targetURL, configuration: config)
+        NSWorkspace.shared.openApplication(at: targetURL, configuration: config) { _, _ in
+            exit(0)
+        }
+        // Safety exit if completion callback is ever delayed.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) {
+            exit(0)
+        }
     }
 }
 
 MainActor.assumeIsolated {
-    let watcher = USBWatcher()
+    let waitMTP = CommandLine.arguments.contains("--wait-mtp")
+    let watcher = USBWatcher(waitMTPMode: waitMTP)
     watcher.start()
 }

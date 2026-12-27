@@ -3,6 +3,7 @@ import Foundation
 import Network
 
 protocol InboundQuickShareDelegate: AnyObject {
+    func inboundDidIdentifyPeer(name: String, ip: String?)
     func inboundDidRequestConsent(_ request: QuickShareIncomingRequest, connection: InboundQuickShareConnection)
     func inboundDidEmitEvent(_ event: QuickShareTransferEvent)
     func inboundDidClose(id: String)
@@ -236,6 +237,11 @@ final class InboundQuickShareConnection: QuickShareConnection, @unchecked Sendab
         }
         remoteDeviceName = info.name ?? req.endpointName ?? "Android Phone"
         remoteDeviceType = info.deviceType
+        var senderIP: String?
+        if case let .hostPort(host: host, port: _) = connection.currentPath?.remoteEndpoint {
+            senderIP = QuickShareNetworkUtils.normalizeIP("\(host)")
+        }
+        delegate?.inboundDidIdentifyPeer(name: remoteDeviceName, ip: senderIP)
         state = .receivedConnectionRequest
     }
 

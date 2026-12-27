@@ -14,6 +14,7 @@ public final class QuickShareService: NSObject, InboundQuickShareDelegate, Outbo
     public var onIncomingRequest: (@Sendable (QuickShareIncomingRequest) -> Void)?
     public var onTransferEvent: (@Sendable (QuickShareTransferEvent) -> Void)?
     public var onStatusChanged: (@Sendable (Bool, String?) -> Void)?
+    public var onPeerNameLearned: (@Sendable (String, String) -> Void)?
 
     private let queue = DispatchQueue(label: "io.github.greencord.quickshare", qos: .utility)
     private let endpointID: String
@@ -23,10 +24,30 @@ public final class QuickShareService: NSObject, InboundQuickShareDelegate, Outbo
     private var isEnabled = false
     private var listener: NWListener?
     private var browser: NWBrowser?
+    private var learnedNamesByIP: [String: String] = [:]
+    private var customNamesByIP: [String: String] = [:]
 
-    private var foundServices: [String: (result: NWBrowser.Result, peer: QuickSharePeer)] = [:]
+    private struct DiscoveredService {
+        var result: NWBrowser.Result
+        var advertisedName: String?
+        var deviceType: QuickShareDeviceType
+        var ipAddress: String?
+        var peerID: String
+        var txtToken: String
+        var isReachable: Bool
+        var isProbing: Bool
+        var suppressedToken: String?
+    }
+
+    private var foundServices: [String: DiscoveredService] = [:]
     private var inboundConnections: [String: InboundQuickShareConnection] = [:]
     private var outboundConnections: [String: OutboundQuickShareConnection] = [:]
+    private var probeConnections: [String: OutboundQuickShareConnection] = [:]
+    private var outboundPeerByTransferID: [String: String] = [:]
+    private var acceptedTransferIDs: Set<String> = []
+    private var peerProbeTimer: DispatchSourceTimer?
+    private static let peerProbeInterval: TimeInterval = 3.0
+    private static let peerProbeTimeout: TimeInterval = 1.5
 
     public init(
         deviceName: String? = nil,
@@ -67,8 +88,11 @@ public final class QuickShareService: NSObject, InboundQuickShareDelegate, Outbo
         queue.async { [weak self] in
             guard let self else { return }
             self.isEnabled = false
+            self.stopPeerProbeTimerLocked()
             self.stopListenerLocked()
             self.stopBrowserLocked()
+            self.probeConnections.values.forEach { $0.cancelTransfer() }
+            self.probeConnections.removeAll()
             self.foundServices.removeAll()
             self.emitPeers()
             self.onStatusChanged?(false, nil)
@@ -79,14 +103,58 @@ public final class QuickShareService: NSObject, InboundQuickShareDelegate, Outbo
         queue.async { [weak self] in
             guard let self else { return }
             self.isEnabled = false
+            self.stopPeerProbeTimerLocked()
             self.stopListenerLocked()
             self.stopBrowserLocked()
+            self.probeConnections.values.forEach { $0.cancelTransfer() }
+            self.probeConnections.removeAll()
             self.foundServices.removeAll()
             self.emitPeers()
             self.onStatusChanged?(false, nil)
             self.isEnabled = true
             self.startListenerLocked()
             self.startBrowserLocked()
+        }
+    }
+
+    public func loadKnownPeerNames(learned: [String: String], custom: [String: String]) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.learnedNamesByIP = learned
+            self.customNamesByIP = custom
+            self.emitPeers()
+        }
+    }
+
+    public func setCustomPeerName(_ name: String?, forIP ip: String) {
+        queue.async { [weak self] in
+            guard let self, let normalized = QuickShareNetworkUtils.normalizeIP(ip) else { return }
+            let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if trimmed.isEmpty {
+                self.customNamesByIP.removeValue(forKey: normalized)
+            } else {
+                self.customNamesByIP[normalized] = trimmed
+            }
+            self.emitPeers()
+        }
+    }
+
+    public func refreshPeers() {
+        queue.async { [weak self] in
+            guard let self, self.isEnabled else { return }
+            for id in Array(self.foundServices.keys) {
+                self.foundServices[id]?.suppressedToken = nil
+                self.foundServices[id]?.isReachable = false
+            }
+            self.emitPeers()
+            self.startBrowserLocked()
+            for id in Array(self.foundServices.keys) {
+                if self.foundServices[id]?.advertisedName == nil {
+                    self.probeHandshakeAvailabilityLocked(id: id)
+                } else {
+                    self.probePeerLocked(id: id)
+                }
+            }
         }
     }
 
@@ -129,17 +197,19 @@ public final class QuickShareService: NSObject, InboundQuickShareDelegate, Outbo
             let tcp = NWProtocolTCP.Options()
             tcp.noDelay = true
             let conn = NWConnection(to: found.result.endpoint, using: NWParameters(tls: .none, tcp: tcp))
+            let peerName = self.resolveDisplayName(for: found, multipleUnnamed: false).name
             let outbound = OutboundQuickShareConnection(
                 connection: conn,
                 id: transferID,
                 queue: self.queue,
                 localEndpointID: self.endpointID,
                 localDeviceName: self.deviceName,
-                peerName: found.peer.name,
+                peerName: peerName,
                 urlsToSend: fileURLs
             )
             outbound.delegate = self
             self.outboundConnections[transferID] = outbound
+            self.outboundPeerByTransferID[transferID] = peerID
             outbound.start()
         }
     }
@@ -251,8 +321,21 @@ public final class QuickShareService: NSObject, InboundQuickShareDelegate, Outbo
         let params = NWParameters.tcp
         params.includePeerToPeer = false
         let nwBrowser = NWBrowser(for: descriptor, using: params)
-        nwBrowser.browseResultsChangedHandler = { [weak self] _, changes in
+        nwBrowser.browseResultsChangedHandler = { [weak self] allResults, changes in
             guard let self, self.isEnabled else { return }
+            // Reconcile against the full live set so removed peers never linger if a delta is missed.
+            let liveIDs = Set(allResults.compactMap { self.parseEndpointID(from: $0) }.filter { $0 != self.endpointID })
+            var removedAny = false
+            for existingID in Array(self.foundServices.keys) where !liveIDs.contains(existingID) {
+                self.foundServices.removeValue(forKey: existingID)
+                removedAny = true
+            }
+            if removedAny {
+                self.emitPeers()
+            }
+            if self.foundServices.isEmpty {
+                self.stopPeerProbeTimerLocked()
+            }
             for change in changes {
                 switch change {
                 case let .added(result):
@@ -321,21 +404,46 @@ public final class QuickShareService: NSObject, InboundQuickShareDelegate, Outbo
               let info = QuickShareEndpointInfo(data: infoData) else {
             return
         }
-        let displayName: String
-        if let name = info.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
-            displayName = name
+        let advertisedName = info.name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveAdvertised = (advertisedName?.isEmpty == false) ? advertisedName : nil
+        let txtIP = txt.dictionary["IPv4"].flatMap(QuickShareNetworkUtils.normalizeIP)
+        let isHiddenName = (effectiveAdvertised == nil)
+
+        if var existing = foundServices[peerID], existing.txtToken == encodedInfo {
+            existing.result = result
+            existing.advertisedName = effectiveAdvertised
+            existing.deviceType = info.deviceType
+            if let txtIP { existing.ipAddress = txtIP }
+            foundServices[peerID] = existing
+            if !existing.isReachable && !existing.isProbing && existing.suppressedToken != encodedInfo {
+                if isHiddenName {
+                    probeHandshakeAvailabilityLocked(id: peerID)
+                } else {
+                    probePeerLocked(id: peerID)
+                }
+            }
         } else {
-            // Modern Android Quick Share omits the plaintext name in mDNS ("hasName" bit = 0).
-            switch info.deviceType {
-            case .phone: displayName = "Android Phone"
-            case .tablet: displayName = "Android Tablet"
-            case .computer: displayName = "Nearby Computer"
-            case .unknown: displayName = "Nearby Android Device"
+            foundServices[peerID] = DiscoveredService(
+                result: result,
+                advertisedName: effectiveAdvertised,
+                deviceType: info.deviceType,
+                ipAddress: txtIP,
+                peerID: peerID,
+                txtToken: encodedInfo,
+                isReachable: false,
+                isProbing: false,
+                suppressedToken: nil
+            )
+            emitPeers()
+            if isHiddenName {
+                // Hidden-name 0x32 records are sent in both Contacts Only and Everyone mode;
+                // run one silent pre-Introduction handshake check so Contacts Only phones stay hidden.
+                probeHandshakeAvailabilityLocked(id: peerID)
+            } else {
+                probePeerLocked(id: peerID)
             }
         }
-        let peer = QuickSharePeer(id: peerID, name: displayName, deviceType: info.deviceType)
-        foundServices[peerID] = (result: result, peer: peer)
-        emitPeers()
+        startPeerProbeTimerLocked()
     }
 
     private func handleServiceRemoved(_ result: NWBrowser.Result) {
@@ -343,16 +451,164 @@ public final class QuickShareService: NSObject, InboundQuickShareDelegate, Outbo
         if foundServices.removeValue(forKey: peerID) != nil {
             emitPeers()
         }
+        if foundServices.isEmpty {
+            stopPeerProbeTimerLocked()
+        }
+    }
+
+    private func startPeerProbeTimerLocked() {
+        guard peerProbeTimer == nil, isEnabled, !foundServices.isEmpty else { return }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + Self.peerProbeInterval, repeating: Self.peerProbeInterval)
+        timer.setEventHandler { [weak self] in
+            self?.probeAllPeersLocked()
+        }
+        timer.resume()
+        peerProbeTimer = timer
+    }
+
+    private func stopPeerProbeTimerLocked() {
+        peerProbeTimer?.cancel()
+        peerProbeTimer = nil
+    }
+
+    private func probeAllPeersLocked() {
+        guard isEnabled else {
+            stopPeerProbeTimerLocked()
+            return
+        }
+        if foundServices.isEmpty {
+            stopPeerProbeTimerLocked()
+            return
+        }
+        for peerID in Array(foundServices.keys) {
+            probePeerLocked(id: peerID)
+        }
+    }
+
+    /// Verifies in real time that the peer's advertised TCP endpoint is actually reachable
+    /// (no protocol bytes sent, so zero popups on the phone).
+    private func probePeerLocked(id peerID: String) {
+        guard isEnabled,
+              var entry = foundServices[peerID],
+              !entry.isProbing,
+              entry.suppressedToken != entry.txtToken else {
+            return
+        }
+        // Skip probing while an active transfer is already using this peer.
+        if outboundPeerByTransferID.values.contains(peerID) {
+            return
+        }
+
+        entry.isProbing = true
+        foundServices[peerID] = entry
+        let token = entry.txtToken
+
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        let probeConn = NWConnection(to: entry.result.endpoint, using: NWParameters(tls: .none, tcp: tcp))
+        let stateBox = ProbeFinishFlag()
+
+        let finish: @Sendable (Bool, String?) -> Void = { [weak self] reachable, resolvedIP in
+            guard stateBox.claim() else { return }
+            probeConn.cancel()
+            guard let self else { return }
+            self.queue.async {
+                guard var current = self.foundServices[peerID], current.txtToken == token else { return }
+                current.isProbing = false
+                let ipChanged = (resolvedIP != nil && current.ipAddress != resolvedIP)
+                if let resolvedIP { current.ipAddress = resolvedIP }
+                let changed = (current.isReachable != reachable) || ipChanged
+                current.isReachable = reachable
+                self.foundServices[peerID] = current
+                if changed {
+                    self.emitPeers()
+                }
+            }
+        }
+
+        probeConn.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                var resolvedIP: String?
+                if case let .hostPort(host: host, port: _) = probeConn.currentPath?.remoteEndpoint {
+                    resolvedIP = QuickShareNetworkUtils.normalizeIP("\(host)")
+                }
+                finish(true, resolvedIP)
+            case .failed, .cancelled:
+                finish(false, nil)
+            default:
+                break
+            }
+        }
+        probeConn.start(queue: queue)
+        queue.asyncAfter(deadline: .now() + Self.peerProbeTimeout) {
+            finish(false, nil)
+        }
+    }
+
+    private func resolveDisplayName(for entry: DiscoveredService, multipleUnnamed: Bool) -> (name: String, hasCustom: Bool, isHidden: Bool) {
+        if let advertised = entry.advertisedName, !advertised.isEmpty {
+            return (advertised, false, false)
+        }
+        if let ip = entry.ipAddress {
+            if let custom = customNamesByIP[ip], !custom.isEmpty {
+                return (custom, true, false)
+            }
+            if let learned = learnedNamesByIP[ip], !learned.isEmpty {
+                return (learned, false, false)
+            }
+        }
+        let base: String
+        switch entry.deviceType {
+        case .phone: base = "Android Phone"
+        case .tablet: base = "Android Tablet"
+        case .computer: base = "Nearby Computer"
+        case .unknown: base = "Nearby Android Device"
+        }
+        return (multipleUnnamed ? "\(base) (\(entry.peerID))" : base, false, true)
     }
 
     private func emitPeers() {
-        let peers = foundServices.values.map(\.peer).sorted {
+        let visibleEntries = foundServices.values.filter { $0.isReachable && $0.suppressedToken != $0.txtToken }
+        let unnamedCount = visibleEntries.filter { entry in
+            if entry.advertisedName != nil { return false }
+            if let ip = entry.ipAddress, (customNamesByIP[ip] != nil || learnedNamesByIP[ip] != nil) { return false }
+            return true
+        }.count
+        let peers = visibleEntries.map { entry in
+            let resolved = resolveDisplayName(for: entry, multipleUnnamed: unnamedCount > 1)
+            return QuickSharePeer(
+                id: entry.peerID,
+                name: resolved.name,
+                deviceType: entry.deviceType,
+                isHiddenName: resolved.isHidden,
+                ipAddress: entry.ipAddress,
+                hasCustomName: resolved.hasCustom
+            )
+        }.sorted {
             $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
         }
         onPeersChanged?(peers)
     }
 
     // MARK: - Connection Delegates
+
+    func inboundDidIdentifyPeer(name: String, ip: String?) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let ip = ip.flatMap(QuickShareNetworkUtils.normalizeIP),
+              trimmed != "Android Phone" else {
+            return
+        }
+        // Automatically remember the real phone name sent during Phone → Mac Quick Share
+        // so future Mac → Phone discovery displays it even when Android hides its mDNS name.
+        if learnedNamesByIP[ip] != trimmed {
+            learnedNamesByIP[ip] = trimmed
+            onPeerNameLearned?(ip, trimmed)
+            emitPeers()
+        }
+    }
 
     func inboundDidRequestConsent(_ request: QuickShareIncomingRequest, connection: InboundQuickShareConnection) {
         onIncomingRequest?(request)
@@ -367,10 +623,101 @@ public final class QuickShareService: NSObject, InboundQuickShareDelegate, Outbo
     }
 
     func outboundDidEmitEvent(_ event: QuickShareTransferEvent) {
+        switch event {
+        case let .accepted(id):
+            acceptedTransferIDs.insert(id)
+        case let .failed(id, _):
+            // If the phone rejected/dropped/timed out before accepting (e.g. switched to Contacts Only),
+            // hide this stale advertisement until it updates its TXT record or the user refreshes.
+            if !acceptedTransferIDs.contains(id),
+               let peerID = outboundPeerByTransferID[id],
+               var entry = foundServices[peerID] {
+                entry.suppressedToken = entry.txtToken
+                entry.isReachable = false
+                foundServices[peerID] = entry
+                emitPeers()
+            }
+        default:
+            break
+        }
         onTransferEvent?(event)
     }
 
+    /// Performs a single silent Quick Share handshake stopping BEFORE IntroductionFrame
+    /// (zero popup / zero filename sent) to filter out Contacts Only peers that still
+    /// advertise a hidden-name 0x32 mDNS record and keep TCP port 53601 open.
+    private func probeHandshakeAvailabilityLocked(id peerID: String) {
+        guard isEnabled,
+              var entry = foundServices[peerID],
+              !entry.isProbing,
+              entry.suppressedToken != entry.txtToken else {
+            return
+        }
+        if outboundPeerByTransferID.values.contains(peerID) {
+            return
+        }
+        entry.isProbing = true
+        foundServices[peerID] = entry
+        let token = entry.txtToken
+        let probeID = "probe-\(UUID().uuidString)"
+
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        let conn = NWConnection(to: entry.result.endpoint, using: NWParameters(tls: .none, tcp: tcp))
+        let probeName = resolveDisplayName(for: entry, multipleUnnamed: false).name
+        let probe = OutboundQuickShareConnection(
+            connection: conn,
+            id: probeID,
+            queue: queue,
+            localEndpointID: endpointID,
+            localDeviceName: deviceName,
+            peerName: probeName,
+            urlsToSend: [],
+            probeOnly: true,
+            onProbeResult: { [weak self] accepting in
+                guard let self else { return }
+                self.queue.async {
+                    self.probeConnections.removeValue(forKey: probeID)
+                    guard var current = self.foundServices[peerID], current.txtToken == token else { return }
+                    current.isProbing = false
+                    if accepting {
+                        current.suppressedToken = nil
+                        let changed = !current.isReachable
+                        current.isReachable = true
+                        self.foundServices[peerID] = current
+                        if changed { self.emitPeers() }
+                    } else {
+                        current.suppressedToken = token
+                        let changed = current.isReachable
+                        current.isReachable = false
+                        self.foundServices[peerID] = current
+                        if changed { self.emitPeers() }
+                    }
+                }
+            }
+        )
+        probe.delegate = self
+        probeConnections[probeID] = probe
+        probe.start()
+    }
+
     func outboundDidClose(id: String) {
+        probeConnections.removeValue(forKey: id)
         outboundConnections.removeValue(forKey: id)
+        outboundPeerByTransferID.removeValue(forKey: id)
+        acceptedTransferIDs.remove(id)
+    }
+}
+
+private final class ProbeFinishFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var finished = false
+
+    func claim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if finished { return false }
+        finished = true
+        return true
     }
 }

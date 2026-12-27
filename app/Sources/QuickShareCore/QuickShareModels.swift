@@ -24,11 +24,24 @@ public struct QuickSharePeer: Identifiable, Sendable, Equatable {
     public let id: String
     public let name: String
     public let deviceType: QuickShareDeviceType
+    public let isHiddenName: Bool
+    public let ipAddress: String?
+    public let hasCustomName: Bool
 
-    public init(id: String, name: String, deviceType: QuickShareDeviceType) {
+    public init(
+        id: String,
+        name: String,
+        deviceType: QuickShareDeviceType,
+        isHiddenName: Bool = false,
+        ipAddress: String? = nil,
+        hasCustomName: Bool = false
+    ) {
         self.id = id
         self.name = name
         self.deviceType = deviceType
+        self.isHiddenName = isHiddenName
+        self.ipAddress = ipAddress
+        self.hasCustomName = hasCustomName
     }
 }
 
@@ -110,6 +123,7 @@ public enum QuickShareError: LocalizedError, Sendable, Equatable {
     case notEnoughSpace
     case unsupportedType
     case timedOut
+    case unavailable
 
     public var errorDescription: String? {
         switch self {
@@ -124,6 +138,7 @@ public enum QuickShareError: LocalizedError, Sendable, Equatable {
         case .notEnoughSpace: return "Not enough free storage on the receiving device."
         case .unsupportedType: return "Unsupported Quick Share attachment type."
         case .timedOut: return "Quick Share request timed out."
+        case .unavailable: return "Phone isn't accepting Quick Share right now. Set Quick Share to Everyone and keep it unlocked."
         }
     }
 }
@@ -227,5 +242,21 @@ public enum QuickSharePathUtils {
             counter += 1
         } while FileManager.default.fileExists(atPath: candidate.path)
         return candidate
+    }
+}
+
+public enum QuickShareNetworkUtils {
+    /// Normalizes IPv4/IPv6 strings by stripping interface scope suffixes (`%en0`)
+    /// and IPv4-mapped IPv6 prefixes (`::ffff:`).
+    public static func normalizeIP(_ raw: String) -> String? {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+        if let pct = s.firstIndex(of: "%") {
+            s = String(s[..<pct])
+        }
+        if s.lowercased().hasPrefix("::ffff:") {
+            s = String(s.dropFirst(7))
+        }
+        return s.isEmpty ? nil : s
     }
 }

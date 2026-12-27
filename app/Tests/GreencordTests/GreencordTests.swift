@@ -101,6 +101,10 @@ import TransportCore
     let decodedHidden = hiddenData.flatMap(QuickShareEndpointInfo.init(data:))
     #expect(decodedHidden?.name == nil)
     #expect(decodedHidden?.deviceType == .phone)
+
+    #expect(QuickShareNetworkUtils.normalizeIP("::ffff:192.168.31.122%en0") == "192.168.31.122")
+    #expect(QuickShareNetworkUtils.normalizeIP("192.168.31.122") == "192.168.31.122")
+    #expect(QuickShareNetworkUtils.normalizeIP("   ") == nil)
 }
 
 @Test func quickShareFilenameSanitizationAndUniqueURL() throws {

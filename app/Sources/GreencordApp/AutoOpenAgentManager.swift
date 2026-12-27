@@ -9,6 +9,26 @@ final class AutoOpenAgentManager {
     static let prefsDomain = "io.github.greencord.app"
     static let agentLabel = "io.github.greencord.watcher"
 
+    /// Kept in sync with `GreencordWatcher/main.swift`.
+    private static let androidVendorIDs: [Int] = [
+        0x18D1, // Google
+        0x04E8, // Samsung
+        0x22B8, // Motorola
+        0x2A70, // OnePlus
+        0x2717, // Xiaomi
+        0x0BB4, // HTC
+        0x12D1, // Huawei
+        0x0FCE, // Sony
+        0x1004, // LG
+        0x0B05, // ASUS
+        0x22D9, // OPPO / Realme
+        0x2D95, // vivo
+        0x17EF, // Lenovo
+        0x19D2, // ZTE
+        0x0E8D, // MediaTek
+        0x2E04, // Nothing
+    ]
+
     private let defaults: UserDefaults?
     private let plistURL: URL
 
@@ -56,18 +76,22 @@ final class AutoOpenAgentManager {
             syncLaunchAgent(enabled: true)
             return
         }
-        let installedPath: String? = {
-            guard let data = try? Data(contentsOf: plistURL),
-                  let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
-                  let args = dict["ProgramArguments"] as? [String] else {
-                return nil
-            }
-            return args.first
+        let plistDict: [String: Any]? = {
+            guard let data = try? Data(contentsOf: plistURL) else { return nil }
+            return try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
         }()
+        let installedPath = (plistDict?["ProgramArguments"] as? [String])?.first
+        let hasLegacyKeys = (plistDict?["KeepAlive"] != nil)
+            || (plistDict?["RunAtLoad"] != nil)
+            || (plistDict?["LaunchEvents"] == nil)
+        let launchEvents = plistDict?["LaunchEvents"] as? [String: Any]
+        let matching = launchEvents?["com.apple.iokit.matching"] as? [String: Any]
+        let hasDeviceRules = (matching?["io.github.greencord.usb-18d1"] != nil)
+        let modeMismatch = (hasDeviceRules != !requireMTP)
         let currentMtime = watcherBinaryMtime(at: watcherURL)
         let savedMtime = defaults?.object(forKey: "watcherBinaryMtime") as? Double
         let mtimeChanged = (currentMtime != nil && savedMtime != currentMtime)
-        if installedPath != watcherURL.path || mtimeChanged {
+        if installedPath != watcherURL.path || mtimeChanged || hasLegacyKeys || modeMismatch {
             syncLaunchAgent(enabled: true)
         }
     }
@@ -90,15 +114,37 @@ final class AutoOpenAgentManager {
 
     @discardableResult
     func syncLaunchAgent(enabled: Bool) -> String? {
+        let domain = "gui/\(getuid())"
         if enabled {
             guard let watcherURL = watcherExecutableURL() else {
                 return "Watcher helper not found inside app bundle. Build Greencord.app with scripts/build-app.sh."
             }
+            var matchingRules: [String: Any] = [
+                "io.github.greencord.mtp-interface": [
+                    "IOProviderClass": "IOUSBHostInterface",
+                    "bInterfaceClass": 6,
+                    "bInterfaceSubClass": 1,
+                    "bInterfaceProtocol": 1,
+                    "IOMatchLaunchStream": true,
+                ]
+            ]
+            if !requireMTP {
+                for vendor in Self.androidVendorIDs {
+                    matchingRules[String(format: "io.github.greencord.usb-%04x", vendor)] = [
+                        "IOProviderClass": "IOUSBHostDevice",
+                        "idVendor": vendor,
+                        "IOMatchLaunchStream": true,
+                    ]
+                }
+            }
+            // Event-driven LaunchEvents: launchd only runs greencord-watcher when a matching USB
+            // device connects, so nothing stays running in the background when idle.
             let plist: [String: Any] = [
                 "Label": Self.agentLabel,
                 "ProgramArguments": [watcherURL.path],
-                "RunAtLoad": true,
-                "KeepAlive": ["SuccessfulExit": false],
+                "LaunchEvents": [
+                    "com.apple.iokit.matching": matchingRules
+                ],
                 "ProcessType": "Background",
                 "LowPriorityIO": true,
             ]
@@ -112,13 +158,17 @@ final class AutoOpenAgentManager {
                 if let mtime = watcherBinaryMtime(at: watcherURL) {
                     defaults?.set(mtime, forKey: "watcherBinaryMtime")
                 }
+                _ = runLaunchctl(["bootout", "\(domain)/\(Self.agentLabel)"])
                 _ = runLaunchctl(["unload", plistURL.path])
-                _ = runLaunchctl(["load", "-w", plistURL.path])
+                if runLaunchctl(["bootstrap", domain, plistURL.path]) != 0 {
+                    _ = runLaunchctl(["load", "-w", plistURL.path])
+                }
                 return nil
             } catch {
                 return error.localizedDescription
             }
         } else {
+            _ = runLaunchctl(["bootout", "\(domain)/\(Self.agentLabel)"])
             _ = runLaunchctl(["unload", "-w", plistURL.path])
             try? FileManager.default.removeItem(at: plistURL)
             return nil

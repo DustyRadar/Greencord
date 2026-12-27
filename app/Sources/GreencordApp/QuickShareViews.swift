@@ -22,9 +22,20 @@ struct QuickShareCardView: View {
                         .foregroundStyle(model.quickShareError != nil ? .orange : .secondary)
                 }
                 Spacer()
+                if model.quickShareEnabled {
+                    Button {
+                        model.refreshQuickSharePeers()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Re-check nearby Quick Share devices")
+                }
                 Circle()
                     .fill(statusDotColor)
                     .frame(width: 8, height: 8)
+                    .help(model.quickShareReady ? "Mac is listening for Quick Share on Wi-Fi" : "Quick Share not ready")
             }
 
             if model.quickShareEnabled {
@@ -56,14 +67,38 @@ struct QuickShareCardView: View {
                                     .font(.title3)
                                     .foregroundStyle(Color.greencordEmerald)
                                     .frame(width: 24)
-                                Text(peer.name)
-                                    .font(.callout.weight(.medium))
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(peer.name)
+                                        .font(.callout.weight(.medium))
+                                    if peer.isHiddenName {
+                                        Text("Hidden name • right-click to nickname")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
                                 Spacer()
                                 Button("Send Files…") {
                                     model.promptQuickShareSend(to: peer)
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
+                            }
+                            .contextMenu {
+                                Button("Send Files…") {
+                                    model.promptQuickShareSend(to: peer)
+                                }
+                                if peer.ipAddress != nil {
+                                    Divider()
+                                    Button("Rename Device…") {
+                                        model.quickShareRenameText = peer.isHiddenName ? "" : peer.name
+                                        model.quickShareRenameTarget = peer
+                                    }
+                                    if peer.hasCustomName {
+                                        Button("Reset Name") {
+                                            model.resetQuickSharePeerName(for: peer)
+                                        }
+                                    }
+                                }
                             }
                             .padding(.horizontal, 10)
                             .padding(.vertical, 8)
@@ -172,8 +207,8 @@ struct QuickShareCardView: View {
         if !model.quickShareEnabled { return "Disabled" }
         if let err = model.quickShareError { return err }
         if !model.quickShareReady { return "Starting on local Wi-Fi…" }
-        if model.quickSharePeers.isEmpty { return "Ready — visible as \"\(model.quickShareDeviceName)\"" }
-        return "\(model.quickSharePeers.count) device\(model.quickSharePeers.count == 1 ? "" : "s") nearby"
+        if model.quickSharePeers.isEmpty { return "Listening as \"\(model.quickShareDeviceName)\"" }
+        return "\(model.quickSharePeers.count) device\(model.quickSharePeers.count == 1 ? "" : "s") reachable on Wi-Fi"
     }
 
     private var statusDotColor: Color {
@@ -391,8 +426,15 @@ struct QuickSharePeerPickerSheet: View {
                                 Image(systemName: peer.deviceType.sfSymbol)
                                     .foregroundStyle(Color.greencordEmerald)
                                     .frame(width: 22)
-                                Text(peer.name)
-                                    .font(.callout.weight(.medium))
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(peer.name)
+                                        .font(.callout.weight(.medium))
+                                    if peer.isHiddenName {
+                                        Text("Hidden name (share once from phone to auto-name)")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
                                 Spacer()
                                 Image(systemName: "arrow.up.circle.fill")
                                     .foregroundStyle(Color.greencordEmerald)

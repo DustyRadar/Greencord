@@ -22,6 +22,9 @@ struct SettingsView: View {
                     .disabled(!autoOpenEnabled)
                     .onChange(of: autoOpenRequireMTP) { _, v in
                         AutoOpenAgentManager.shared.requireMTP = v
+                        if autoOpenEnabled {
+                            agentStatusError = AutoOpenAgentManager.shared.syncLaunchAgent(enabled: true)
+                        }
                     }
 
                 Toggle("Bring window to front automatically", isOn: $autoOpenBringToFront)
@@ -36,10 +39,10 @@ struct SettingsView: View {
                         .foregroundStyle(.orange)
                 } else {
                     Text(autoOpenEnabled && AutoOpenAgentManager.shared.isAgentInstalled
-                        ? "Background USB watcher active (0% idle CPU)."
+                        ? "On-demand USB trigger active (nothing runs in the background while unplugged)."
                         : (autoOpenEnabled
-                            ? "Toggle off and back on once to activate the background USB watcher."
-                            : "Background USB watcher disabled."))
+                            ? "Toggle off and back on once to activate the USB trigger."
+                            : "Auto-open on USB connect disabled."))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -95,7 +98,21 @@ struct SettingsView: View {
                     .controlSize(.small)
                 }
 
-                Text(model.quickShareError ?? "Works with your phone's built-in Quick Share on the same Wi-Fi (or mobile hotspot). No Android app required.")
+                Toggle(
+                    "Start Greencord at login (keeps Quick Share ready)",
+                    isOn: Binding(
+                        get: { model.launchAtLogin },
+                        set: { model.setLaunchAtLogin($0) }
+                    )
+                )
+
+                if let err = model.launchAtLoginError {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+
+                Text(model.quickShareError ?? "Closing the window hides Greencord from the Dock and keeps Quick Share listening in the Menu Bar. Press ⌘Q to quit completely.")
                     .font(.caption)
                     .foregroundStyle(model.quickShareError != nil ? .orange : .secondary)
             }
@@ -138,6 +155,6 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 540, height: 620)
+        .frame(width: 540, height: 675)
     }
 }

@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import PreviewEngine
 import QuickShareCore
+import ServiceManagement
 import SwiftUI
 import TransportCore
 import UniformTypeIdentifiers
@@ -184,6 +185,11 @@ final class AppModel {
     var quickShareOutgoingWaiting: (id: String, peerName: String, pinCode: String)?
     var quickSharePendingFiles: [URL] = []
     var showQuickSharePeerPicker = false
+    var quickShareRenameTarget: QuickSharePeer?
+    var quickShareRenameText = ""
+    var launchAtLogin: Bool = false
+    var launchAtLoginError: String?
+    var onOpenMainWindow: (() -> Void)?
     private var quickShareTransferMap: [String: UUID] = [:]
     private let prefsDefaults = UserDefaults(suiteName: "io.github.greencord.app")
 
@@ -210,6 +216,7 @@ final class AppModel {
     private var toastTask: Task<Void, Never>?
     private var autoConnectTask: Task<Void, Never>?
     private var isBackgroundChecking = false
+    private var userManuallyDisconnected = false
     private var keyMonitor: Any?
     private var scrollSwipeMonitor: Any?
     private var dragMonitor: Any?
@@ -237,6 +244,9 @@ final class AppModel {
         self.quickShareSaveFolder = savedFolder
         self.quickShareDeviceName = resolvedName
         self.quickShareService = QuickShareService(deviceName: resolvedName, saveDirectory: savedFolder)
+        if Bundle.main.bundleURL.pathExtension == "app" {
+            self.launchAtLogin = (SMAppService.mainApp.status == .enabled)
+        }
 
         editWatcher = EditSyncWatcher { [weak self] item, url in
             Task { @MainActor [weak self] in
@@ -249,6 +259,9 @@ final class AppModel {
             }
         }
         configureQuickShareCallbacks()
+        let learned = defaults?.dictionary(forKey: "quickShareLearnedPeerNames") as? [String: String] ?? [:]
+        let custom = defaults?.dictionary(forKey: "quickShareCustomPeerNames") as? [String: String] ?? [:]
+        quickShareService.loadKnownPeerNames(learned: learned, custom: custom)
         if savedEnabled {
             quickShareService.start()
         }
@@ -494,10 +507,15 @@ final class AppModel {
                 }.value
                 let hasMTP = report.devices.contains(where: \.isMtpCandidate)
                 if hasMTP {
-                    await self.connect(mode: .mtp, silent: true)
-                } else if self.isWaitingForFileTransfer {
-                    self.isWaitingForFileTransfer = false
-                    self.connectionError = nil
+                    if !self.userManuallyDisconnected {
+                        await self.connect(mode: .mtp, silent: true)
+                    }
+                } else {
+                    self.userManuallyDisconnected = false
+                    if self.isWaitingForFileTransfer {
+                        self.isWaitingForFileTransfer = false
+                        self.connectionError = nil
+                    }
                 }
                 self.diagnostics = report
             }
@@ -557,23 +575,40 @@ final class AppModel {
             return
         }
 
-        // Re-arm greencord-watcher so flipping back to File Transfer opens Greencord again
-        // even if Android reuses the same USB interface entry without re-enumerating.
-        DistributedNotificationCenter.default().postNotificationName(
-            Notification.Name("io.github.greencord.watcher.rearm"),
-            object: nil,
-            userInfo: nil,
-            deliverImmediately: true
-        )
+        // Keep Greencord running silently in the Menu Bar (hidden from the Dock) while Quick Share
+        // is enabled so incoming phone-to-Mac shares still wake the window automatically.
+        if shouldRunInMenuBarOnly {
+            for window in NSApp.windows where window.canBecomeMain && window.title != "Greencord Settings" {
+                window.orderOut(nil)
+            }
+            if !settingsVisible && !NativeMediaWindowController.shared.isVisible {
+                NSApp.setActivationPolicy(.accessory)
+            }
+            return
+        }
+
+        // If the phone is still plugged in (switched back to No data transfer) and Greencord is
+        // exiting, wait for File Transfer on demand and exit immediately on unplug or reopen.
+        if stillConnected, let watcherURL = AutoOpenAgentManager.shared.watcherExecutableURL() {
+            let proc = Process()
+            proc.executableURL = watcherURL
+            proc.arguments = ["--wait-mtp"]
+            proc.standardInput = FileHandle.nullDevice
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            try? proc.run()
+        }
         NSApp.terminate(nil)
     }
 
     func connect(mode: TransportMode? = nil, silent: Bool = false) async {
         let targetMode = mode ?? preferredEngine
         if isConnecting || isBackgroundChecking { return }
+        if silent && userManuallyDisconnected { return }
         if silent {
             isBackgroundChecking = true
         } else {
+            userManuallyDisconnected = false
             isConnecting = true
             connectionError = nil
         }
@@ -642,7 +677,13 @@ final class AppModel {
                 return
             }
 
+            // Guard against Disconnect Safely being clicked while connect() was in flight.
+            if silent && userManuallyDisconnected {
+                await newTransport.disconnect()
+                return
+            }
             // If a prior session was active somehow, close it cleanly first.
+            let wasDisconnected = (transport == nil)
             if let old = transport {
                 await old.disconnect()
             }
@@ -660,6 +701,9 @@ final class AppModel {
             storages = usableStorages
             activeStorage = firstStorage
             transport = newTransport
+            if wasDisconnected && silent {
+                showMainWindow()
+            }
             await reloadCurrentDirectory()
             showToast("Connected to \(newTransport.summary.name)")
 
@@ -678,7 +722,12 @@ final class AppModel {
         }
     }
 
-    func disconnect() async {
+    func disconnect(userInitiated: Bool = false) async {
+        if userInitiated {
+            userManuallyDisconnected = true
+            isWaitingForFileTransfer = false
+            connectionError = nil
+        }
         cancelInFlightNavigation()
         editWatcher?.stopAll()
         NativeMediaWindowController.shared.close()
@@ -701,6 +750,9 @@ final class AppModel {
         pendingThumbnailQueue = []
         queuedThumbnailIDs = []
         isLoadingDirectory = false
+        if userInitiated {
+            showToast("Disconnected safely")
+        }
     }
 
     func switchTransportMode(to mode: TransportMode) async {
@@ -1633,17 +1685,20 @@ final class AppModel {
                 self.quickShareError = err
             }
         }
+        quickShareService.onPeerNameLearned = { [weak self] ip, name in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                var learned = self.prefsDefaults?.dictionary(forKey: "quickShareLearnedPeerNames") as? [String: String] ?? [:]
+                learned[ip] = name
+                self.prefsDefaults?.set(learned, forKey: "quickShareLearnedPeerNames")
+            }
+        }
         quickShareService.onIncomingRequest = { [weak self] req in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.quickShareIncomingRequest = req
                 NSApp.requestUserAttention(.informationalRequest)
-                if !NSApp.isActive {
-                    NSApp.activate(ignoringOtherApps: true)
-                }
-                if let win = NSApp.windows.first(where: { $0.canBecomeMain && $0.title != "Greencord Settings" }) {
-                    win.makeKeyAndOrderFront(nil)
-                }
+                self.showMainWindow()
             }
         }
         quickShareService.onTransferEvent = { [weak self] event in
@@ -1720,6 +1775,44 @@ final class AppModel {
         }
     }
 
+    var shouldRunInMenuBarOnly: Bool {
+        quickShareEnabled && showMenuBarExtra
+    }
+
+    func showMainWindow() {
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+        if let win = NSApp.windows.first(where: { $0.canBecomeMain && $0.title != "Greencord Settings" }) {
+            win.makeKeyAndOrderFront(nil)
+        } else {
+            onOpenMainWindow?()
+        }
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        guard Bundle.main.bundleURL.pathExtension == "app" else {
+            launchAtLoginError = "Install Greencord.app in /Applications to enable Launch at Login."
+            return
+        }
+        launchAtLoginError = nil
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            launchAtLogin = (SMAppService.mainApp.status == .enabled)
+            if enabled && SMAppService.mainApp.status == .requiresApproval {
+                launchAtLoginError = "Approve Greencord in System Settings → General → Login Items."
+            }
+        } catch {
+            launchAtLogin = (SMAppService.mainApp.status == .enabled)
+            launchAtLoginError = error.localizedDescription
+        }
+    }
+
     func updateQuickShareEnabled(_ enabled: Bool) {
         quickShareEnabled = enabled
         prefsDefaults?.set(enabled, forKey: "quickShareEnabled")
@@ -1737,6 +1830,33 @@ final class AppModel {
         quickShareError = nil
         quickShareReady = false
         quickShareService.restart()
+    }
+
+    func refreshQuickSharePeers() {
+        quickShareService.refreshPeers()
+    }
+
+    func commitQuickSharePeerRename() {
+        guard let target = quickShareRenameTarget else { return }
+        quickShareRenameTarget = nil
+        guard let ip = target.ipAddress else { return }
+        let trimmed = quickShareRenameText.trimmingCharacters(in: .whitespacesAndNewlines)
+        var custom = prefsDefaults?.dictionary(forKey: "quickShareCustomPeerNames") as? [String: String] ?? [:]
+        if trimmed.isEmpty {
+            custom.removeValue(forKey: ip)
+        } else {
+            custom[ip] = trimmed
+        }
+        prefsDefaults?.set(custom, forKey: "quickShareCustomPeerNames")
+        quickShareService.setCustomPeerName(trimmed.isEmpty ? nil : trimmed, forIP: ip)
+    }
+
+    func resetQuickSharePeerName(for peer: QuickSharePeer) {
+        guard let ip = peer.ipAddress else { return }
+        var custom = prefsDefaults?.dictionary(forKey: "quickShareCustomPeerNames") as? [String: String] ?? [:]
+        custom.removeValue(forKey: ip)
+        prefsDefaults?.set(custom, forKey: "quickShareCustomPeerNames")
+        quickShareService.setCustomPeerName(nil, forIP: ip)
     }
 
     func updateQuickShareDeviceName(_ name: String) {
@@ -1812,20 +1932,14 @@ final class AppModel {
         if quickSharePeers.count == 1 {
             sendFilesViaQuickShare(files, to: quickSharePeers[0])
         } else {
-            NSApp.activate(ignoringOtherApps: true)
-            if let win = NSApp.windows.first(where: { $0.canBecomeMain && $0.title != "Greencord Settings" }) {
-                win.makeKeyAndOrderFront(nil)
-            }
+            showMainWindow()
             quickSharePendingFiles = files
             showQuickSharePeerPicker = true
         }
     }
 
     func sendFilesViaQuickShare(_ urls: [URL], to peer: QuickSharePeer) {
-        NSApp.activate(ignoringOtherApps: true)
-        if let win = NSApp.windows.first(where: { $0.canBecomeMain && $0.title != "Greencord Settings" }) {
-            win.makeKeyAndOrderFront(nil)
-        }
+        showMainWindow()
         quickShareService.sendFiles(urls, toPeerID: peer.id)
     }
 
